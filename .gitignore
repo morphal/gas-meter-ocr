@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# local tooling
+.harness-profile/
+*.stackdump
+
+# deployment
+.env
+.env.*
+!.env.example
+data/
