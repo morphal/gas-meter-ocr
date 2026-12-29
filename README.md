@@ -10,7 +10,8 @@ can't jump further than the meter's maximum flow allows, and when the picture is
 <img src="docs/images/overlay.jpg" width="560" alt="Gas meter photo with the located display outlined in red and each digit in a green box">
 
 - Finds the display in every frame, so the camera can move a little.
-- Runs on a CPU without a neural network or a cloud service. One frame takes less than 0.2 s on a PC.
+- Runs on a CPU without a neural network, training or a cloud service. One frame takes less than 0.2 s on a PC. See
+  [how recognition works](#how-recognition-works).
 - Works with any camera that serves a JPEG snapshot or an MJPEG stream over HTTP.
 - Creates its Home Assistant entities by itself and works with the Energy dashboard.
 - Keeps the frames and a log, so any published value can be checked against its photo.
@@ -181,6 +182,55 @@ All settings are environment variables. [`.env.example`](.env.example) lists the
   poller refuses to start. You can raise `METER_CONFIRM_MAX_GAP_S` and `METER_REF_MAX_AGE_S`, but wider windows make the
   checks weaker.
 
+## How recognition works
+
+**There is no trained model.** The reader uses classic image processing (OpenCV) and the known shape of seven-segment
+digits. Nothing has to be trained, and the only thing to label is one photo of your meter, see
+[Calibration](#calibration).
+
+<img src="docs/images/digits.png" width="560" alt="The straightened display and the seven digits cut from it">
+
+1. **Find the display.** Two methods look for the four corners of the glass:
+   - *Contour:* find the white dial, then the area inside it that has the colour of the glass.
+   - *Template:* match ORB feature points (printed text, logo) with the calibration photo and transfer the corners marked
+     there. This works even when glare changes the colour of the glass.
+
+   If both find the display but their corners differ by more than 3 % of its width, the contour result is not trusted.
+2. **Straighten it.** The display is warped to a flat 352×112 image, and local contrast is raised (top picture).
+3. **Cut the digits.** The slant of the digits is removed, and a grid of seven equal cells is shifted and scaled until the
+   lines between the cells hold the least ink. Each cell becomes a 20×32 image (bottom picture).
+4. **Recognise each digit.** The reader measures how dark each of the seven segments is and compares the result with the
+   patterns of 0–9 and a blank cell. The closer the match, the higher the probability. If nothing is close, the class
+   is `other`.
+5. **Put the number together.** Without a last value, the most probable digit in each position is taken, and the
+   confidence is the product of the seven probabilities. With a last value, only numbers the meter could have reached
+   since then are compared, and the confidence shows how clearly the best one wins. At one frame per minute there are
+   about 120 such numbers instead of ten million.
+6. **Check for contradictions.** Glare, digits that don't fit the last value and weak digits lower the status to
+   `low_confidence` or `reference_conflict`.
+
+The confidence is a score for comparing readings, not a measured probability: 90 % doesn't mean that exactly 9 of 10
+such readings are correct.
+
+More details are in [docs/design.md](docs/design.md).
+
+### Optional neural network
+
+Step 4 can be replaced with a small convolutional network in ONNX format (`"classifier": "cnn"` and `cnn_model_path` in
+the reader's `config.json`). **No trained model is included**, and the training script
+[`tools/train_cnn.py`](tools/train_cnn.py) is an untested starting point. The Docker image doesn't contain ONNX Runtime;
+install the `cnn` extra to use it.
+
+Training needs labelled 20×32 digit images, one folder per class: `0` to `9`, `blank` and `other`. The reader can
+collect them from frames it reads with at least 99 % confidence:
+
+```sh
+meter_ocr read frame.jpg --dataset-dir dataset
+```
+
+It skips digits with glare and uses its own answers as labels. So check the folders by eye, and add difficult and
+unreadable digits by hand, because those are the ones it leaves out.
+
 ## How a value is accepted
 
 1. **Two frames must agree.** The second reading must be equal to the first or higher by no more than the maximum flow
@@ -214,8 +264,6 @@ And the reader gives each frame a status:
 | `display_not_found` | no display in the picture |
 | `bad_input` | not an image, or too small |
 
-The recognition itself is described in [docs/design.md](docs/design.md).
-
 ### Limits
 
 - A misread that repeats on every frame, for example from a fixed reflection on one digit, is not detected. Fix the
@@ -225,23 +273,64 @@ The recognition itself is described in [docs/design.md](docs/design.md).
 
 ## Calibration
 
-Look at how the reader sees your picture:
+Calibration tells the reader what your meter looks like. It uses **one photo on which you mark the display**. The image
+comes with a calibration for the Grand 6. Try it first: if the check below looks right, you don't need your own.
+
+### Check
 
 ```sh
 meter_ocr fetch --out first.jpg --env-file .env
 meter_ocr read first.jpg --debug-dir dbg
 ```
 
-In `dbg/overlay.png`, the red outline should follow the edge of the glass, and each green box should hold one digit. If
-they don't, give the display corners in pixels, in the order top left, top right, bottom right, bottom left:
+In `dbg/overlay.png`, the red outline should follow the edge of the glass, and each green box should hold one digit, as in
+the photo at the top of this page. `dbg/digit_0.png` to `digit_6.png` should each show one whole digit.
+
+### Mark the display
+
+Take a sharp photo without glare. Open it in any image editor that shows the cursor position in pixels and write down
+the four **corners of the glass**, not of the digits. The order is top left, top right, bottom right, bottom left as you
+read the display, even if the photo is tilted.
 
 ```sh
-meter_ocr calibrate first.jpg --corners "x,y x,y x,y x,y" --out data/calibration
+meter_ocr calibrate first.jpg --corners "222,164 505,257 486,332 201,236" --out data/calibration
 meter_ocr read first.jpg --config data/calibration/config.json --debug-dir dbg
 ```
 
-If the boxes are still off, add `--layout left,right,top,bottom` and `--digit-width`. Then set
-`METER_CONFIG=/data/calibration/config.json` in `.env`.
+The corners in this example belong to `tests/data/sample_frame.png`. `calibrate` prints a warning if it can't find the
+glass by its colour.
+
+If the outline is right but the green boxes are not, also describe the row of digits. Measure it in
+`dbg/rectified.png`, which is always 352×112 pixels, and give fractions of its width and height:
+
+| Option | What to measure | Grand 6 |
+|---|---|---|
+| `--layout left,right,top,bottom` | left edge of the first digit cell ÷ 352, right edge of the last cell ÷ 352, top and bottom of the digits ÷ 112 | `0.258,0.947,0.12,0.965` |
+| `--digit-width` | width of a digit such as 0 or 8 ÷ width of its cell | `0.72` |
+| `--n-digits` | number of digit positions | `7` |
+
+A cell is the distance from one digit to the same point of the next one.
+
+Finally, set `METER_CONFIG=/data/calibration/config.json` in `.env` and restart the container.
+
+### What calibration changes
+
+| File | Content | If it is wrong |
+|---|---|---|
+| `reference.png`, `reference.json` | your photo and the marked corners | the template method finds the display in the wrong place or not at all |
+| `glass.json` | colour range of the glass compared with the dial, and the colour channel with the best contrast | the contour method misses the display or cuts off its edge |
+| `layout.json` | where the digits are on the glass | digits are cut off or two share a box |
+| `config.json` | limits and thresholds, shape of the display | see below |
+
+Calibration doesn't teach the reader new digit shapes. It only affects where it looks. A poor calibration usually leads to
+more `low_confidence` and `display_not_found` frames, so values arrive less often.
+
+Calibrate again if you replace the meter or the camera, or if the angle or the lighting changes a lot. Small shifts of the
+camera are fine.
+
+For another meter, also edit these values in your `config.json`: `decimals` (digits after the point) and `qmax_m3h` (the
+maximum flow printed on the meter). `qmax_m3h` decides how fast the value may grow, so a value that is too low blocks
+correct readings, and one that is too high weakens the check.
 
 These commands use a local [installation](#development). In Docker, write `docker compose run --rm meter-ocr` instead of
 `meter_ocr`, leave out `--env-file` and keep all files under `/data`.
