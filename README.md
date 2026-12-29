@@ -283,3 +283,7 @@ results are expected and mark a [known limit](docs/design.md#known-limits).
 
 To build the image locally, run `docker build -t gas-meter-ocr .`. On every push to `main`, GitHub Actions runs the tests,
 reads the sample photo inside the new image and publishes it to `ghcr.io/morphal/gas-meter-ocr`.
+
+## License
+
+[MIT](LICENSE)
